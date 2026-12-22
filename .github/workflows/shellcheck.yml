@@ -1,4 +1,4 @@
-name: ShellCheck
+name: ShellCheck & Tests
 
 on:
   push:
@@ -23,8 +23,8 @@ jobs:
 
       - name: Check LF line endings
         run: |
-          if grep -nU $'\r' vps-setup.sh; then
-            echo "::error file=vps-setup.sh::CRLF line endings detected. Use LF."
+          if grep -nU $'\r' vps-setup.sh tests/*.bats; then
+            echo "::error::CRLF line endings detected. Use LF."
             exit 1
           fi
 
@@ -33,3 +33,18 @@ jobs:
           command -v shellcheck >/dev/null || (sudo apt-get update && sudo apt-get install -y shellcheck)
           shellcheck --version
           shellcheck -x vps-setup.sh
+
+  test:
+    name: Bats unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install bats
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bats
+
+      - name: Run bats tests
+        run: bats tests/vps-setup.bats
