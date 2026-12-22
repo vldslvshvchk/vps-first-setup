@@ -805,7 +805,7 @@ else
     TMP_FILE=$(mktemp)
     _TMPFILES+=("$TMP_FILE")
 
-    awk -v new_port="$NEW_PORT" '
+    if ! { awk -v new_port="$NEW_PORT" '
     BEGIN { port_set=0; password_auth_set=0; inserted=0 }
     # Если в конфиге есть блок Match, недостающие глобальные директивы
     # вставляем ДО него — Port внутри Match запрещён и ломает sshd -t.
@@ -830,12 +830,12 @@ else
         if (!port_set)          print "Port", new_port
         if (!password_auth_set) print "PasswordAuthentication no"
     }
-    ' "$MAIN_CONFIG" > "$TMP_FILE" \
-        && cp "$TMP_FILE" "$MAIN_CONFIG" \
-        || die \
+    ' "$MAIN_CONFIG" > "$TMP_FILE" && cp "$TMP_FILE" "$MAIN_CONFIG"; }; then
+        die \
             "Ошибка при обновлении $MAIN_CONFIG" \
             "  Оригинал сохранён в: $MAIN_CONFIG_BACKUP
   Восстановить: cp $MAIN_CONFIG_BACKUP $MAIN_CONFIG"
+    fi
 
     tmpfile_remove "$TMP_FILE"
 
