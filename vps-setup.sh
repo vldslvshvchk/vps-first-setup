@@ -676,7 +676,7 @@ main() {
     log_step "Обнаружена ОС: ${bold}$OS_NAME $OS_VERSION${plain}"
 
     if is_supported_os "$OS_ID" "$OS_NAME" "$OS_VERSION"; then
-        log_ok "$OS_CHECK_MSG"
+        log_ok "$OS_CHECK_MSG (семейство: $OS_FAMILY)"
     else
         die "$OS_CHECK_MSG" \
             "  Поддерживаются: Ubuntu 22.04 LTS+ и Debian 12 (Bookworm)+"
@@ -1242,8 +1242,7 @@ main() {
 
         # Проверяем, что порт реально слушается после перезапуска
         local port_ok=false
-        local try
-        for try in 1 2 3; do
+        for _ in 1 2 3; do
             if verify_port_listening "$NEW_PORT"; then
                 port_ok=true
                 break
