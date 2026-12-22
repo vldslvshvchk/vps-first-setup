@@ -1,0 +1,35 @@
+name: ShellCheck
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Syntax, line endings & ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check bash syntax
+        run: bash -n vps-setup.sh
+
+      - name: Check LF line endings
+        run: |
+          if grep -nU $'\r' vps-setup.sh; then
+            echo "::error file=vps-setup.sh::CRLF line endings detected. Use LF."
+            exit 1
+          fi
+
+      - name: Run ShellCheck
+        run: |
+          command -v shellcheck >/dev/null || (sudo apt-get update && sudo apt-get install -y shellcheck)
+          shellcheck --version
+          shellcheck -x vps-setup.sh
