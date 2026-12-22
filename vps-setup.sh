@@ -79,7 +79,7 @@ die() {
         echo -e "${yellow}  Повторный запуск: sudo bash $(realpath "$0")${plain}"
     else
         echo -e "${yellow}  Скрипт был запущен через пайп — сохраните его в файл и запустите:${plain}"
-        echo -e "${yellow}    sudo bash setup.sh${plain}"
+        echo -e "${yellow}    sudo bash vps-setup.sh${plain}"
     fi
     echo -e "${red}${bold}══════════════════════════════════════════════════════${plain}"
     echo
@@ -103,7 +103,6 @@ die() {
 # результат дополнительно сохраняется в отдельный файл рядом с флагом,
 # чтобы при пропуске шага переменная восстанавливалась, а не терялась.
 SETUP_DIR="/root/.setup"
-mkdir -p "$SETUP_DIR"
 
 step_done() {
     # Возвращает 0 (true) если флаг шага существует
@@ -120,18 +119,27 @@ mark_done() {
 #  Вспомогательные функции
 # ============================================================
 
-# ask_yn: возвращает 0 при y, 1 при n.
-# Явный return нужен чтобы set -e не прервал скрипт при ответе "n".
+# ask_yn: возвращает 0 при y/yes, 1 при n/no.
+# Читаем строку целиком (read -r), чтобы лишние символы не попадали
+# в следующий запрос ввода, и повторяем при пустом/некорректном ответе.
 ask_yn() {
-    echo -ne "${yellow}  ?  $1 (y/n): ${plain}"
-    local REPLY=''
-    read -r -n 1 REPLY
-    echo
-    if [[ $REPLY =~ ^[Yy]$ ]]; then
-        return 0
-    else
-        return 1
-    fi
+    local prompt="$1"
+    local reply=''
+    while true; do
+        echo -ne "${yellow}  ?  $prompt (y/n): ${plain}"
+        if ! read -r reply; then
+            echo
+            die "Неожиданный конец ввода (EOF) при ожидании ответа на: $prompt"
+        fi
+        # Убираем пробелы по краям
+        reply="${reply#"${reply%%[![:space:]]*}"}"
+        reply="${reply%"${reply##*[![:space:]]}"}"
+        case "${reply,,}" in
+            y|yes) return 0 ;;
+            n|no)  return 1 ;;
+            *)     log_error "Введите y или n" ;;
+        esac
+    done
 }
 
 # set_password: устанавливает пароль с повтором при ошибке.
@@ -143,6 +151,8 @@ set_password() {
         if passwd "$target_user"; then
             log_ok "Пароль пользователя $target_user установлен"
             break
+        elif [[ ! -t 0 ]]; then
+            die "Не удалось установить пароль для $target_user (неинтерактивный ввод)"
         else
             log_error "Не удалось установить пароль — попробуем ещё раз"
         fi
@@ -152,13 +162,13 @@ set_password() {
 # pkg_installed: проверяет установлен ли пакет через dpkg-query.
 # Надёжнее dpkg -l: не обрезает длинные имена пакетов.
 pkg_installed() {
-    dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed"
+    LC_ALL=C dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed"
 }
 
 # user_in_group: проверяет членство пользователя в группе.
-# Надёжнее groups | grep: читает через id, сравнивает строку целиком (-x).
+# Надёжнее groups | grep: читает через id, сравнивает строку целиком (-xF).
 user_in_group() {
-    id -nG "$1" | tr ' ' '\n' | grep -qx "$2"
+    id -nG "$1" | tr ' ' '\n' | grep -qxF -- "$2"
 }
 
 # restart_ssh: применяет новый sshd_config и перезапускает SSH.
@@ -174,13 +184,20 @@ user_in_group() {
 # переходим на классический сервис ssh.service — тогда Port из sshd_config
 # становится единственным источником правды.
 restart_ssh() {
-    if systemctl is-enabled ssh.socket &>/dev/null; then
+    if systemctl is-enabled ssh.socket &>/dev/null || systemctl is-active --quiet ssh.socket; then
         log_info "Обнаружена socket activation (ssh.socket)"
         log_info "Порт из sshd_config игнорируется в этом режиме — переключаемся на ssh.service"
-        systemctl disable --now ssh.socket || die \
-            "Не удалось отключить ssh.socket" \
-            "  systemctl status ssh.socket
+        if systemctl is-enabled ssh.socket &>/dev/null; then
+            systemctl disable --now ssh.socket || die \
+                "Не удалось отключить ssh.socket" \
+                "  systemctl status ssh.socket
   systemctl disable --now ssh.socket"
+        else
+            systemctl stop ssh.socket || die \
+                "Не удалось остановить ssh.socket" \
+                "  systemctl status ssh.socket
+  systemctl stop ssh.socket"
+        fi
         systemctl daemon-reload
         log_ok "ssh.socket отключён — Port из sshd_config теперь применяется"
     fi
@@ -203,8 +220,13 @@ restart_ssh() {
 # check_internet: проверяет доступность интернета перед сетевыми операциями
 check_internet() {
     log_info "Проверка подключения к интернету..."
-    if ! curl -fsSL --max-time 5 https://1.1.1.1 &>/dev/null \
-        && ! ping -c 1 -W 3 8.8.8.8 &>/dev/null; then
+    local ok=false
+    if command -v curl &>/dev/null && curl -sS -o /dev/null --max-time 5 https://1.1.1.1 &>/dev/null; then
+        ok=true
+    elif command -v ping &>/dev/null && ping -c 1 -W 3 8.8.8.8 &>/dev/null; then
+        ok=true
+    fi
+    if [[ "$ok" != true ]]; then
         die \
             "Нет подключения к интернету" \
             "  Проверьте сетевые настройки сервера:
@@ -234,13 +256,22 @@ apt_wait() {
     local WAITED=0
     local INTERVAL=3
     local busy=true
+    local lock_tool=""
+
+    if command -v fuser &>/dev/null; then
+        lock_tool="fuser"
+    elif command -v lsof &>/dev/null; then
+        lock_tool="lsof"
+    else
+        log_warn "Утилиты fuser/lsof не найдены — пропускаем ожидание dpkg/apt локов"
+        busy=false
+    fi
 
     while $busy; do
         busy=false
         local lock
         for lock in "${LOCK_FILES[@]}"; do
-            # fuser возвращает 0 если файл занят каким-либо процессом
-            if [ -f "$lock" ] && fuser "$lock" &>/dev/null; then
+            if [ -f "$lock" ] && "$lock_tool" "$lock" &>/dev/null; then
                 busy=true
                 break
             fi
@@ -299,8 +330,11 @@ tmpfile_remove() {
     rm -f "$target"
     local i
     for i in "${!_TMPFILES[@]}"; do
-        [[ "${_TMPFILES[$i]}" == "$target" ]] && unset '_TMPFILES[i]'
+        if [[ "${_TMPFILES[$i]}" == "$target" ]]; then
+            unset '_TMPFILES[i]'
+        fi
     done
+    return 0
 }
 
 # ============================================================
@@ -352,6 +386,10 @@ else
         "  Установите Ubuntu 22.04 LTS или новее"
 fi
 
+# Создаём каталог флагов только после подтверждения root и поддерживаемой ОС
+mkdir -p "$SETUP_DIR"
+chmod 700 "$SETUP_DIR"
+
 # ============================================================
 #  3. Таймзона
 # ============================================================
@@ -360,7 +398,7 @@ section "Таймзона"
 if step_done 3; then
     log_ok "Шаг уже выполнен — пропускаем"
 else
-    TIMEZONE=$(timedatectl show -p Timezone --value)
+    TIMEZONE=$(timedatectl show -p Timezone --value 2>/dev/null || echo "неизвестна")
     log_step "Текущая таймзона: ${bold}$TIMEZONE${plain}"
 
     if ask_yn "Хотите изменить таймзону?"; then
@@ -406,7 +444,7 @@ else
                 log_info "Поиск по названию: timedatectl list-timezones | grep -i <название>"
                 while true; do
                     read -r -p "  Введите таймзону (Region/City): " chosen_tz
-                    if timedatectl list-timezones | grep -qx "$chosen_tz"; then
+                    if timedatectl list-timezones | grep -xF -- "$chosen_tz" >/dev/null; then
                         break
                     else
                         log_error "Неизвестная таймзона: '$chosen_tz' — попробуйте снова"
@@ -480,9 +518,8 @@ fi
 #  5. Смена пароля root
 # ============================================================
 section "Смена пароля root"
-# Пароль root не кэшируем флагом — это интерактивное действие безопасности,
-# которое должно выполняться каждый раз если шаг не был пройден ранее.
-# При повторном запуске пользователь может просто установить тот же пароль.
+# Сам пароль нигде не сохраняется — отмечается только факт прохождения шага.
+# При повторном запуске, если шаг ещё не завершён, пароль запрашивается снова.
 if step_done 5; then
     log_ok "Шаг уже выполнен — пропускаем"
 else
@@ -512,7 +549,9 @@ else
     username=''
     while true; do
         read -r -p "  Имя пользователя: " username
-        if [[ "$username" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+        if [[ "$username" == "root" ]]; then
+            log_error "Нельзя указывать root — создайте отдельного пользователя"
+        elif [[ "$username" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
             break
         else
             log_error "Недопустимое имя. Строчные буквы, цифры, '-' или '_', до 32 символов"
@@ -574,7 +613,13 @@ fi
 # ============================================================
 section "Настройка SSH-ключа"
 
-SSH_DIR="/home/$username/.ssh"
+USER_HOME=$(getent passwd "$username" | cut -d: -f6 || true)
+if [[ -z "$USER_HOME" ]]; then
+    die \
+        "Не удалось определить домашний каталог пользователя $username" \
+        "  Проверьте: getent passwd $username"
+fi
+SSH_DIR="$USER_HOME/.ssh"
 AUTH_KEYS="$SSH_DIR/authorized_keys"
 
 if step_done 8; then
@@ -592,7 +637,7 @@ else
 
     # Показываем уже добавленные ключи — полезно при повторном запуске
     if [[ -s "$AUTH_KEYS" ]]; then
-        EXISTING_KEYS=$(ssh-keygen -l -f "$AUTH_KEYS" 2>/dev/null | wc -l || echo 0)
+        EXISTING_KEYS=$(ssh-keygen -l -f "$AUTH_KEYS" 2>/dev/null | wc -l) || EXISTING_KEYS=0
         if (( EXISTING_KEYS > 0 )); then
             log_warn "В authorized_keys уже есть ключей: $EXISTING_KEYS"
             ssh-keygen -l -f "$AUTH_KEYS" 2>/dev/null | while read -r line; do
@@ -622,13 +667,19 @@ else
     ssh_key=''
     while true; do
         read -r -p "  Введите SSH-ключ: " ssh_key
+        ssh_key="${ssh_key#"${ssh_key%%[![:space:]]*}"}"
+        ssh_key="${ssh_key%"${ssh_key##*[![:space:]]}"}"
         if validate_ssh_key "$ssh_key"; then
             # -qxF: совпадение строки целиком (-x), без regex (-F).
             # Предотвращает дублирование при повторном запуске.
-            if grep -qxF "$ssh_key" "$AUTH_KEYS" 2>/dev/null; then
+            if grep -qxF -- "$ssh_key" "$AUTH_KEYS" 2>/dev/null; then
                 log_warn "Этот ключ уже есть в authorized_keys — пропускаем"
             else
-                echo "$ssh_key" >> "$AUTH_KEYS"
+                # Гарантируем перевод строки перед дописыванием в непустой файл
+                if [[ -s "$AUTH_KEYS" && -n "$(tail -c1 "$AUTH_KEYS")" ]]; then
+                    printf '\n' >> "$AUTH_KEYS"
+                fi
+                printf '%s\n' "$ssh_key" >> "$AUTH_KEYS"
                 log_ok "SSH-ключ добавлен"
             fi
             break
@@ -675,10 +726,15 @@ if step_done 9; then
     fi
     log_step "SSH-порт из предыдущего запуска: ${bold}$NEW_PORT${plain}"
 else
+    if ! command -v sshd &>/dev/null || [[ ! -f "$MAIN_CONFIG" ]]; then
+        die \
+            "openssh-server не установлен или $MAIN_CONFIG не найден" \
+            "  apt-get install -y openssh-server"
+    fi
+
     MAIN_CONFIG_BACKUP="${MAIN_CONFIG}.backup.$(date +%Y%m%d_%H%M%S)"
     # Определяем текущий SSH-порт: сначала ищем слушающий процесс,
-    # затем читаем из конфига. Работает независимо от того, какой порт
-    # был установлен при предыдущем запуске скрипта.
+    # затем ssh.socket (Ubuntu 24.04+), затем читаем из конфига.
     #
     # ВАЖНО: извлечение делается через awk (только фильтрация и вывод
     # поля, без match() с массивом захвата) + sed -E для парсинга порта.
@@ -692,10 +748,15 @@ else
         | sed -E 's/.*:([0-9]+)$/\1/' || true)
     if [[ -n "$SS_PORT" && "$SS_PORT" =~ ^[0-9]+$ ]]; then
         CURRENT_SSH_PORT="$SS_PORT"
-    elif [[ -f "$MAIN_CONFIG" ]]; then
-        CFG_PORT=$(grep -E "^Port " "$MAIN_CONFIG" 2>/dev/null \
-            | awk '{print $2}' | head -n1 || true)
-        [[ -n "$CFG_PORT" ]] && CURRENT_SSH_PORT="$CFG_PORT"
+    elif systemctl is-active --quiet ssh.socket 2>/dev/null; then
+        SOCK_PORT=$(systemctl show ssh.socket -p Listen --value 2>/dev/null \
+            | tr ' ' '\n' | sed -nE 's/.*:([0-9]+)$/\1/p; s/^([0-9]+)$/\1/p' | head -n1 || true)
+        [[ -n "$SOCK_PORT" && "$SOCK_PORT" =~ ^[0-9]+$ ]] && CURRENT_SSH_PORT="$SOCK_PORT"
+    fi
+    if [[ "$CURRENT_SSH_PORT" == "неизвестен" && -f "$MAIN_CONFIG" ]]; then
+        CFG_PORT=$(grep -E "^[[:space:]]*Port[[:space:]]+" "$MAIN_CONFIG" 2>/dev/null \
+            | awk '{print $2; exit}' || true)
+        [[ -n "$CFG_PORT" && "$CFG_PORT" =~ ^[0-9]+$ ]] && CURRENT_SSH_PORT="$CFG_PORT"
     fi
     log_step "Текущий SSH-порт: ${bold}$CURRENT_SSH_PORT${plain}"
     log_step "Посмотреть статистику портов: https://www.shodan.io/search/facet?query=ssh&facet=port"
@@ -745,7 +806,14 @@ else
     _TMPFILES+=("$TMP_FILE")
 
     awk -v new_port="$NEW_PORT" '
-    BEGIN { port_set=0; password_auth_set=0 }
+    BEGIN { port_set=0; password_auth_set=0; inserted=0 }
+    # Если в конфиге есть блок Match, недостающие глобальные директивы
+    # вставляем ДО него — Port внутри Match запрещён и ломает sshd -t.
+    !inserted && /^[[:space:]]*Match[[:space:]]+/ {
+        if (!port_set)          { print "Port", new_port; port_set=1 }
+        if (!password_auth_set) { print "PasswordAuthentication no"; password_auth_set=1 }
+        inserted=1
+    }
     /^[[:space:]]*#?[[:space:]]*Port[[:space:]]+/ {
         if (!port_set) { print "Port", new_port; port_set=1; next }
     }
@@ -772,31 +840,55 @@ else
     tmpfile_remove "$TMP_FILE"
 
     # Обработка дополнительных конфигов в sshd_config.d/
+    # OpenSSH применяет первое совпадение (first-match-wins), а Include стоит
+    # в начале sshd_config на Ubuntu — поэтому директивы в .conf перекрывают
+    # основной конфиг. Сохраняем временные бэкапы, чтобы откатить их при ошибке.
+    CONFIG_DIR_ORIGS=()
+    CONFIG_DIR_BAKS=()
     if [ -d "$CONFIG_DIR" ]; then
         log_info "Проверка дополнительных конфигов в $CONFIG_DIR..."
         for config_file in "$CONFIG_DIR"/*.conf; do
             [ -f "$config_file" ] || continue
-            if grep -Eq "^[[:space:]]*PasswordAuthentication" "$config_file"; then
-                log_info "  → Исправляем PasswordAuthentication в $(basename "$config_file")"
-                sed -i \
-                    "0,/^[[:space:]]*PasswordAuthentication .*/s//PasswordAuthentication no/" \
-                    "$config_file"
+            if grep -Eq "^[[:space:]]*(PasswordAuthentication|PermitRootLogin|PubkeyAuthentication|Port)[[:space:]]+" "$config_file"; then
+                local_bak=$(mktemp)
+                _TMPFILES+=("$local_bak")
+                cp "$config_file" "$local_bak"
+                CONFIG_DIR_ORIGS+=("$config_file")
+                CONFIG_DIR_BAKS+=("$local_bak")
+
+                log_info "  → Обновляем переопределённые директивы в $(basename "$config_file")"
+                dropin_tmp=$(mktemp)
+                _TMPFILES+=("$dropin_tmp")
+                awk -v new_port="$NEW_PORT" '
+                /^[[:space:]]*PasswordAuthentication[[:space:]]+/ { print "PasswordAuthentication no"; next }
+                /^[[:space:]]*PermitRootLogin[[:space:]]+/        { print "PermitRootLogin no";        next }
+                /^[[:space:]]*PubkeyAuthentication[[:space:]]+/   { print "PubkeyAuthentication yes";  next }
+                /^[[:space:]]*Port[[:space:]]+/                   { print "Port", new_port;            next }
+                { print }
+                ' "$config_file" > "$dropin_tmp" && cp "$dropin_tmp" "$config_file"
+                tmpfile_remove "$dropin_tmp"
             fi
         done
     fi
 
-    # Валидация конфига — при ошибке восстанавливаем бэкап автоматически
+    # Валидация конфига — при ошибке восстанавливаем основной конфиг и все изменённые drop-in файлы
     log_info "Проверка конфигурации sshd..."
     if ! sshd -t 2>&1; then
-        log_error "Конфигурация SSH содержит ошибки — восстанавливаем бэкап..."
+        log_error "Конфигурация SSH содержит ошибки — восстанавливаем бэкапы..."
         cp "$MAIN_CONFIG_BACKUP" "$MAIN_CONFIG"
+        for i in "${!CONFIG_DIR_ORIGS[@]}"; do
+            cp "${CONFIG_DIR_BAKS[$i]}" "${CONFIG_DIR_ORIGS[$i]}"
+        done
         die \
-            "sshd -t обнаружил ошибки. Конфиг восстановлен из бэкапа." \
+            "sshd -t обнаружил ошибки. Конфиги восстановлены из бэкапа." \
             "  Бэкап: $MAIN_CONFIG_BACKUP
-  Текущий конфиг восстановлен автоматически.
+  Текущие конфиги восстановлены автоматически.
   Проверьте вручную: sshd -t
   Логи: journalctl -u ssh --no-pager -n 20"
     fi
+    for bak_path in "${CONFIG_DIR_BAKS[@]}"; do
+        tmpfile_remove "$bak_path"
+    done
     log_ok "Конфигурация SSH корректна"
 
     echo
@@ -881,7 +973,7 @@ else
 
     # Сбрасываем правила только если UFW ещё не активен —
     # не затираем существующие правила при повторном запуске
-    if ! ufw status 2>/dev/null | grep -q "^Status: active"; then
+    if ! LC_ALL=C ufw status 2>/dev/null | grep -q "^Status: active"; then
         ufw --force reset
         log_info "Правила UFW сброшены (UFW не был активен)"
     fi
@@ -1009,7 +1101,7 @@ else
 
             # Добавляем в fstab только если записи ещё нет.
             # "defaults" вместо устаревшего BSD-флага "sw"
-            if ! grep -qF "$SWAPFILE" /etc/fstab; then
+            if ! grep -qE "^[[:space:]]*${SWAPFILE}[[:space:]]" /etc/fstab; then
                 echo "$SWAPFILE none swap defaults 0 0" >> /etc/fstab
                 log_ok "Запись добавлена в /etc/fstab — swap подключится автоматически после перезагрузки"
             else
@@ -1061,6 +1153,13 @@ else
         if ! command -v cscli &>/dev/null; then
             check_internet
 
+            if ! command -v curl &>/dev/null; then
+                log_info "curl не найден — устанавливаем..."
+                apt_wait apt-get install -y -q curl || die \
+                    "Не удалось установить curl" \
+                    "  apt-get install -y curl"
+            fi
+
             # Скачиваем во временный файл — в curl | sh код возврата curl
             # теряется даже при pipefail если sh завершился успешно
             CROWDSEC_INSTALLER=$(mktemp)
@@ -1073,11 +1172,12 @@ else
   Документация: https://docs.crowdsec.net/docs/getting_started/install_crowdsec/"
 
             log_info "Запуск установщика (добавляет репозиторий CrowdSec)..."
-            sh "$CROWDSEC_INSTALLER" || die \
+            apt_wait sh "$CROWDSEC_INSTALLER" || die \
                 "Ошибка установщика CrowdSec" \
                 "  Попробуйте добавить репозиторий вручную:
   curl -s https://packagecloud.io/install/repositories/crowdsec/crowdsec/script.deb.sh | bash
   Документация: https://docs.crowdsec.net/docs/getting_started/install_crowdsec/"
+            tmpfile_remove "$CROWDSEC_INSTALLER"
 
             log_info "Установка пакета crowdsec..."
             apt_wait apt-get update -q || die "Ошибка apt-get update" "  apt-get update"
@@ -1164,35 +1264,36 @@ EOF
     log_ok "20auto-upgrades настроен"
 
     UNATTENDED_CONF="/etc/apt/apt.conf.d/50unattended-upgrades"
+    touch "$UNATTENDED_CONF"
 
-    # set_unattended_param: правит параметр в 50unattended-upgrades.
-    # Если строка есть (в т.ч. закомментированная) — заменяем; нет — дописываем в конец.
+    # set_unattended_param: обновляет директиву в 50unattended-upgrades через awk.
+    # Меняет только первое реальное определение (активное или закомментированное "//"),
+    # не затрагивая обычные комментарии с упоминанием параметра; если строки нет — дописывает.
     set_unattended_param() {
-        local pattern="$1"
-        local replacement="$2"
+        local key="$1"
+        local value="$2"
         local file="$3"
-        if grep -qE "$pattern" "$file"; then
-            sed -i -E "s|$pattern|$replacement|" "$file"
-        else
-            echo "$replacement" >> "$file"
-        fi
+        local tmp
+        tmp=$(mktemp)
+        _TMPFILES+=("$tmp")
+        awk -v key="$key" -v val="$value" '
+            BEGIN { done = 0 }
+            !done && $0 ~ "^[[:space:]]*(//[[:space:]]*)?" key "[[:space:]]+\"" {
+                print key " \"" val "\";"
+                done = 1
+                next
+            }
+            { print }
+            END {
+                if (!done) print key " \"" val "\";"
+            }
+        ' "$file" > "$tmp" && cp "$tmp" "$file"
+        tmpfile_remove "$tmp"
     }
 
-    set_unattended_param \
-        '.*Unattended-Upgrade::Remove-Unused-Dependencies.*' \
-        'Unattended-Upgrade::Remove-Unused-Dependencies "true";' \
-        "$UNATTENDED_CONF"
-
-    # Точный паттерн для Automatic-Reboot — не задевает Automatic-Reboot-Time
-    set_unattended_param \
-        '.*Unattended-Upgrade::Automatic-Reboot[[:space:]]+".*".*;' \
-        'Unattended-Upgrade::Automatic-Reboot "true";' \
-        "$UNATTENDED_CONF"
-
-    set_unattended_param \
-        '.*Unattended-Upgrade::Automatic-Reboot-Time.*' \
-        'Unattended-Upgrade::Automatic-Reboot-Time "04:00";' \
-        "$UNATTENDED_CONF"
+    set_unattended_param "Unattended-Upgrade::Remove-Unused-Dependencies" "true"  "$UNATTENDED_CONF"
+    set_unattended_param "Unattended-Upgrade::Automatic-Reboot"           "true"  "$UNATTENDED_CONF"
+    set_unattended_param "Unattended-Upgrade::Automatic-Reboot-Time"      "04:00" "$UNATTENDED_CONF"
 
     log_ok "50unattended-upgrades настроен (авторестарт в 04:00)"
 
@@ -1242,8 +1343,8 @@ else
         echo "$SUDOERS_LINE" > "$SUDOERS_TMP"
 
         if visudo -c -f "$SUDOERS_TMP" &>/dev/null; then
-            cp "$SUDOERS_TMP" "$SUDOERS_FILE"
-            chmod 0440 "$SUDOERS_FILE"
+            install -m 0440 "$SUDOERS_TMP" "$SUDOERS_FILE"
+            tmpfile_remove "$SUDOERS_TMP"
             log_ok "sudo без пароля активировано: $SUDOERS_FILE"
             log_warn "Отключить при необходимости: rm $SUDOERS_FILE"
             NOPASSWD_ACTIVE=true
@@ -1281,8 +1382,8 @@ echo -e "${bold}${yellow}  Команда для подключения:${plain}
 echo -e "${bold}${cyan}  ssh $username@<IP-сервера> -p $NEW_PORT${plain}"
 echo
 echo -e "${yellow}  Итоговые параметры:${plain}"
-echo -e "${blue}     Пользователь:        ${bold}$username${plain}"
-echo -e "${blue}     SSH порт:            ${bold}$NEW_PORT/tcp${plain}"
+echo -e "${blue}     Пользователь:       ${bold}$username${plain}"
+echo -e "${blue}     SSH порт:           ${bold}$NEW_PORT/tcp${plain}"
 if [[ "$UFW_SSH_MODE" == "any" ]]; then
     echo -e "${blue}     UFW SSH-доступ:     с любого IP${plain}"
 else
@@ -1300,11 +1401,11 @@ else
 fi
 echo -e "${blue}     Авто-обновления:    включены (перезагрузка в 04:00)${plain}"
 if [[ "$NOPASSWD_ACTIVE" == true ]]; then
-    echo -e "${blue}     sudo без пароля:   ${bold}включено${plain}"
+    echo -e "${blue}     sudo без пароля:    ${bold}включено${plain}"
 else
-    echo -e "${blue}     sudo без пароля:   не настроено${plain}"
+    echo -e "${blue}     sudo без пароля:    не настроено${plain}"
 fi
-if [[ -f "$MAIN_CONFIG_BACKUP" ]]; then
+if [[ -n "${MAIN_CONFIG_BACKUP:-}" && -f "$MAIN_CONFIG_BACKUP" ]]; then
     echo -e "${blue}     Бэкап sshd_config:  $MAIN_CONFIG_BACKUP${plain}"
 fi
 echo
